@@ -629,7 +629,9 @@ export function createQueue({
         try {
           ({ increase } = cap.extend(row.spendId, BigInt(row.gas) * BigInt(next.maxFeePerGas) + BigInt(row.value), row.chainId));
         } catch (e) {
-          // Caught here, not thrown through the transaction: the cap's own cap_reached event must stay stored.
+          // Only this one is caught here: the cap refused before it wrote anything, and its cap_reached event must stay
+          // stored. Any other failure goes through the transaction, which takes back what was written.
+          if (!(e instanceof CapReached)) throw e;
           capped = e;
           return;
         }
@@ -651,16 +653,47 @@ export function createQueue({
    * restart between the two left a row whose fees are one eighth below what may be live, so the next raise could be
    * refused for good. Such a row takes the fees of that replacement, which its reservation already covers. The
    * signature is the proof: one eighth more must give exactly the last stored hash. Any other row stays as it is.
+   * Checked before every resend, not once at boot: signing reads the chain id from the node, so it can fail, and then
+   * nothing may be raised yet. Returns the row to go on with.
    */
   async function recoverFees(clients, row) {
     const last = row.hashes.at(-1);
-    if (last === undefined || last === row.hash) return;
+    if (last === undefined || last === row.hash) return row;
     const fees = raisedFees({ maxFeePerGas: BigInt(row.maxFeePerGas), maxPriorityFeePerGas: BigInt(row.maxPriorityFeePerGas) }, null);
     const signed = await sign(clients.walletClient, {
       to: row.to, data: row.data, value: BigInt(row.value), gas: BigInt(row.gas), ...fees, nonce: row.nonce,
     });
-    if (keccak256(signed) !== last) return;
+    if (keccak256(signed) !== last) return row;
     db.updatePending(row.id, { ...row, ...fees });
+    return db.getPending(row.id);
+  }
+
+  /**
+   * A waiting send's turn in the poll loop: raised, or sent again as it is when it is stuck and offers the going rate
+   * already (its fee is not what holds it then). When the raise cannot go out (no room in the cap, or the node refused
+   * it, for instance because the account is too low), the send goes out again as it is: that is reserved, and the node
+   * may never have had it (a restart or a lost answer). Returns resend()'s answer for the last broadcast, and `raised`.
+   */
+  async function resendOrRaise(clients, row, going, block) {
+    const offered = { maxFeePerGas: BigInt(row.maxFeePerGas), maxPriorityFeePerGas: BigInt(row.maxPriorityFeePerGas) };
+    const asItIs = { ...row, sentBlock: block };
+    if (row.status !== 'stuck' || (going !== null && underGoingRate(offered, going))) {
+      const r = await resend(clients, row, { ...asItIs, ...raisedFees(offered, going), attempts: row.attempts + 1 });
+      if (r.outcome === 'capped') {
+        logger.warn(`fee bump of nonce ${row.nonce} on ${row.chainId} waits: spend cap (${r.error.limit}) reached until ${r.error.until}`);
+      } else if (r.outcome === 'refused' && r.isNew) {
+        logger.warn(`fee bump of nonce ${row.nonce} on ${row.chainId} refused: ${r.error.shortMessage ?? r.error.name}`);
+        // Nothing of it went out: the send is what it was before. A transaction already among its hashes may be live
+        // whatever the node says now, so it stays.
+        db.atomically(() => {
+          db.updatePending(row.id, asItIs);
+          cap.undoIncrease(r.increase);
+        });
+      } else {
+        return { ...r, raised: true };
+      }
+    }
+    return { ...(await resend(clients, row, asItIs)), raised: false };
   }
 
   /**
@@ -689,6 +722,63 @@ export function createQueue({
     } finally {
       ticking = false;
     }
+  }
+
+  /** The work of reconcile(), one row after the other. */
+  async function reconcileRows(out) {
+    // Stuck sends too: they resolve only from the chain, like any other. Confirming sends too:
+    // they settle at finality, or go back to pending on a reorg.
+    const waiting = (s) => s === 'pending' || s === 'stuck' || s === 'confirming';
+    const rows = db.listPending().filter((r) => waiting(r.status));
+    const passes = new Map();
+    // The head per chain, read once: a send found reorged here waits a full bump interval from now.
+    // Unreadable: null, and the send keeps its own first block.
+    const heads = new Map();
+    for (const listed of rows) {
+      // Read again: an earlier step may have changed or deleted the row.
+      const row = db.getPending(listed.id);
+      if (!row || busy.has(row.id) || !waiting(row.status)) continue;
+      const clients = chains.get(row.chainId);
+      if (!clients?.walletClient) continue;
+      const { publicClient } = clients;
+      if (!passes.has(row.chainId)) {
+        passes.set(row.chainId, proofPass(clients, row.chainId));
+        heads.set(row.chainId, await publicClient.getBlockNumber({ cacheTime: 0 }).catch(() => null));
+      }
+      const head = heads.get(row.chainId);
+      if (row.status === 'confirming') {
+        // Its own transaction mined: never rebroadcast, only confirmed or found reorged.
+        if ((await resolve(publicClient, row, passes.get(row.chainId), head)) === 'mined') out.mined += 1;
+        continue;
+      }
+      const [latest, pending] = await Promise.all([
+        publicClient.getTransactionCount({ address, blockTag: 'latest' }),
+        publicClient.getTransactionCount({ address, blockTag: 'pending' }),
+      ]);
+      if (row.nonce < latest) {
+        // Mined, replaced (proven at the finalized block), or kept for the poll loop to decide.
+        const r = await resolve(publicClient, row, passes.get(row.chainId), head);
+        if (r === 'mined') out.mined += 1;
+        if (r === 'replaced') out.replaced += 1;
+      } else if (row.nonce >= pending && clients.sponsored !== false) {
+        // The node no longer holds it: the last stored transaction goes out again, as it was signed before. For a stuck
+        // send that is its last replacement, which its reservation already covers. Never on a chain the relayer
+        // does not sponsor: there a stored send is held read-only, its reservation kept.
+        try {
+          const r = await holding(row.id, async () => resend(clients, await recoverFees(clients, row)));
+          if (r === null) continue;
+          if (r.outcome === 'refused') logger.warn(`reconcile: rebroadcast of nonce ${row.nonce} on ${row.chainId} failed: ${r.error.shortMessage ?? r.error.name}`);
+          else {
+            // From now on the send is this transaction: a restart may have come before its first answer.
+            db.updatePending(row.id, { ...r.row, hash: r.hash });
+            out.rebroadcast += 1;
+          }
+        } catch (e) {
+          logger.warn(`reconcile: rebroadcast of nonce ${row.nonce} on ${row.chainId} failed: ${e.shortMessage ?? e.name}`);
+        }
+      }
+    }
+    return out;
   }
 
   return {
@@ -751,69 +841,14 @@ export function createQueue({
      */
     async reconcile() {
       const out = { mined: 0, replaced: 0, rebroadcast: 0 };
-      // Stuck sends too: they resolve only from the chain, like any other. Confirming sends too:
-      // they settle at finality, or go back to pending on a reorg.
-      const waiting = (s) => s === 'pending' || s === 'stuck' || s === 'confirming';
-      const rows = db.listPending().filter((r) => waiting(r.status));
-      // First, and without the network: a failed read below ends this pass.
-      for (const row of rows) {
-        const clients = chains.get(row.chainId);
-        if (!clients?.walletClient || clients.sponsored === false) continue;
-        try {
-          await holding(row.id, () => recoverFees(clients, row));
-        } catch (e) {
-          logger.warn(`reconcile: fees of nonce ${row.nonce} on ${row.chainId} not checked: ${e.shortMessage ?? e.name}`);
-        }
+      // Never beside a pass of the poll loop: each would write back a row the other had changed meanwhile.
+      if (ticking) return out;
+      ticking = true;
+      try {
+        return await reconcileRows(out);
+      } finally {
+        ticking = false;
       }
-      const passes = new Map();
-      // The head per chain, read once: a send found reorged here waits a full bump interval from now.
-      // Unreadable: null, and the send keeps its own first block.
-      const heads = new Map();
-      for (const listed of rows) {
-        // Read again: an earlier step may have changed or deleted the row.
-        const row = db.getPending(listed.id);
-        if (!row || busy.has(row.id) || !waiting(row.status)) continue;
-        const clients = chains.get(row.chainId);
-        if (!clients?.walletClient) continue;
-        const { publicClient } = clients;
-        if (!passes.has(row.chainId)) {
-          passes.set(row.chainId, proofPass(clients, row.chainId));
-          heads.set(row.chainId, await publicClient.getBlockNumber({ cacheTime: 0 }).catch(() => null));
-        }
-        const head = heads.get(row.chainId);
-        if (row.status === 'confirming') {
-          // Its own transaction mined: never rebroadcast, only confirmed or found reorged.
-          if ((await resolve(publicClient, row, passes.get(row.chainId), head)) === 'mined') out.mined += 1;
-          continue;
-        }
-        const [latest, pending] = await Promise.all([
-          publicClient.getTransactionCount({ address, blockTag: 'latest' }),
-          publicClient.getTransactionCount({ address, blockTag: 'pending' }),
-        ]);
-        if (row.nonce < latest) {
-          // Mined, replaced (proven at the finalized block), or kept for the poll loop to decide.
-          const r = await resolve(publicClient, row, passes.get(row.chainId), head);
-          if (r === 'mined') out.mined += 1;
-          if (r === 'replaced') out.replaced += 1;
-        } else if (row.nonce >= pending && clients.sponsored !== false) {
-          // The node no longer holds it: the last stored transaction goes out again, as it was signed before. For a stuck
-          // send that is its last replacement, which its reservation already covers. Never on a chain the relayer
-          // does not sponsor: there a stored send is held read-only, its reservation kept.
-          try {
-            const r = await holding(row.id, () => resend(clients, row));
-            if (r === null) continue;
-            if (r.outcome === 'refused') logger.warn(`reconcile: rebroadcast of nonce ${row.nonce} on ${row.chainId} failed: ${r.error.shortMessage ?? r.error.name}`);
-            else {
-              // From now on the send is this transaction: a restart may have come before its first answer.
-              db.updatePending(row.id, { ...r.row, hash: r.hash });
-              out.rebroadcast += 1;
-            }
-          } catch (e) {
-            logger.warn(`reconcile: rebroadcast of nonce ${row.nonce} on ${row.chainId} failed: ${e.shortMessage ?? e.name}`);
-          }
-        }
-      }
-      return out;
     },
 
     /** One pass of the poll loop: receipts, fee bumps and alerts. */
@@ -864,44 +899,22 @@ export function createQueue({
               logger.warn(`ALERT send stuck on ${chainId}: nonce ${row.nonce} after ${row.attempts} fee bumps`);
               continue;
             }
-            const offered = { maxFeePerGas: BigInt(row.maxFeePerGas), maxPriorityFeePerGas: BigInt(row.maxPriorityFeePerGas) };
             const going = await goingRate();
-            // A stuck send that already offers the going rate is not raised: its fee is not what holds it.
-            let raise = !stuck || (going !== null && underGoingRate(offered, going));
-            const asItIs = { ...row, sentBlock: block };
-            const next = raise ? { ...asItIs, ...raisedFees(offered, going), attempts: row.attempts + 1 } : asItIs;
             let r;
             try {
-              r = await holding(row.id, async () => {
-                const first = await resend(clients, row, next);
-                if (first.outcome !== 'capped') return first;
-                // No room for the replacement's own maximum. What the send offers already is reserved, and the node may
-                // never have had it (a restart or a lost answer): that goes out again instead.
-                logger.warn(`fee bump of nonce ${row.nonce} on ${chainId} waits: ${first.error instanceof CapReached ? `spend cap (${first.error.limit}) reached until ${first.error.until}` : first.error.message}`);
-                raise = false;
-                return resend(clients, row, asItIs);
-              });
+              r = await holding(row.id, async () => resendOrRaise(clients, await recoverFees(clients, row), going, block));
             } catch (e) {
               logger.warn(`resend of nonce ${row.nonce} on ${chainId} failed before the broadcast: ${e.shortMessage ?? e.name}`);
               continue;
             }
-            // 'capped' again only when the reservation itself cannot be read: nothing was stored or sent.
-            if (r === null || r.outcome === 'capped') continue;
+            if (r === null) continue;
             if (r.outcome === 'refused') {
               logger.warn(`resend of nonce ${row.nonce} on ${chainId} failed: ${r.error.shortMessage ?? r.error.name}`);
-              // Nothing of a new replacement went out: the send is what it was before, and is tried again after a full
-              // interval. A transaction already among its hashes may be live whatever the node says now, so it stays.
-              if (r.isNew) {
-                db.atomically(() => {
-                  db.updatePending(row.id, { ...row, sentBlock: block });
-                  cap.undoIncrease(r.increase);
-                });
-              }
               continue;
             }
             // Sent, or possibly live: from now on the send is this replacement.
             db.updatePending(row.id, { ...r.row, hash: r.hash });
-            logger.info(`resent nonce ${row.nonce} on ${chainId} ${raise ? `with fees raised (attempt ${next.attempts})` : 'unchanged'}`);
+            logger.info(`resent nonce ${row.nonce} on ${chainId} ${r.raised ? `with fees raised (attempt ${r.row.attempts})` : 'unchanged'}`);
           }
         }
       } finally {

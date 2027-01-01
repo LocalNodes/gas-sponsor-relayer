@@ -229,11 +229,11 @@ and window: the event names the time the send could fit again, and further refus
   broadcast. An older broadcast's answer never deletes or overwrites newer state.
 - A fee bump first checks the replacement's extra maximum cost against both current windows and stores it as its
   own `open` entry at that time. If the cap has no room (a `cap_reached` event, as for any
-  refusal), the send goes out again at the fees it already holds money for, and a raise is tried again 12 blocks
-  later. A send never runs over the cap.
+  refusal), or the node refuses the raise, the send goes out again at the fees it already holds money for, and a raise
+  is tried again 12 blocks later. A send never runs over the cap.
 - A restart can come after a replacement is stored and before the node has it. The send then goes out again with
   those fees, or higher ones, at the next raise (at boot, when the node holds neither transaction). Rows that an
-  older version left with a replacement's hash but not its fees get those fees at boot.
+  older version left with a replacement's hash but not its fees get those fees before they are sent again.
 - A send's reservation is given back (the send is marked `replaced`, `not_sent` on `GET /sends/:hash`) only with
   proof that none of its broadcasts can ever mine, read on the one proof endpoint (the first RPC URL) in one pass:
   the relayer's nonce count at the `finalized` block is past the send's nonce, and the relayer's transaction with

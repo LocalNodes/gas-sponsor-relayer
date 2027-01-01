@@ -273,7 +273,7 @@ describe('queue', () => {
       assert.deepEqual([row.hash, row.hashes, row.maxFeePerGas, row.attempts], [hash, [hash], GWEI.toString(), 0]);
       assert.equal(cap.status().spentDayWei, (21000n * GWEI).toString(), 'the peak is not held once the node refused it');
     }
-    assert.equal(asked, 5, 'one try per interval');
+    assert.equal(asked, 10, 'one raise per interval, and the send as it is after its refusal');
     chain.state.sendError = null;
     chain.state.rate = rate(12n * GWEI);
     chain.state.block += 12n;
@@ -369,7 +369,7 @@ describe('queue', () => {
       chain.state.block += 12n;
       await queue.tick();
     }
-    assert.deepEqual(offers, [200n, 300n]);
+    assert.deepEqual(offers, [200n, 144n, 300n], 'the last offer again only after the going tip was refused too');
     assert.equal(chain.state.sent.length, 2);
   });
 
@@ -436,35 +436,107 @@ describe('queue', () => {
     return { ...ctx, fees };
   }
 
-  test('queue: a replacement an older version stored without its fees gives the send those fees at boot, so the next raise is above it', async () => {
+  test('queue: a replacement an older version stored without its fees gives the send those fees before its next raise, also when the first check fails', async () => {
     for (const status of ['pending', 'stuck']) {
       const { db, chain, again, fees } = await olderRow();
       db.updatePending(1, { ...db.getPending(1), status });
-      const { publicClient } = chain.chains.get(CHAIN);
-      const count = publicClient.getTransactionCount;
-      publicClient.getTransactionCount = async () => { throw new Error('unreachable'); };
-      await assert.rejects(again.reconcile(), /unreachable/, 'the fees are put right also when the node cannot be read at boot');
-      publicClient.getTransactionCount = count;
-      const row = db.listPending()[0];
-      assert.deepEqual([BigInt(row.maxFeePerGas), BigInt(row.maxPriorityFeePerGas)], [fees.maxFeePerGas, fees.maxPriorityFeePerGas]);
+      const before = db.listPending();
       chain.state.rate = rate(20n * GWEI, GWEI / 10n);
+      const wallet = chain.chains.get(CHAIN).walletClient;
+      const sign = wallet.signTransaction;
+      // Signing reads the chain id from the node: here it cannot be reached at boot and in the first pass.
+      wallet.signTransaction = async () => { throw new Error('unreachable'); };
+      await again.reconcile();
       chain.state.block += 12n;
+      await again.tick();
+      assert.deepEqual(db.listPending(), before, 'nothing is raised from fees that were not checked');
+      wallet.signTransaction = sign;
       await again.tick();
       const next = chain.state.sent.at(-1);
       assert.deepEqual([next.maxFeePerGas, next.maxPriorityFeePerGas], [20n * GWEI, bumpFee(fees.maxPriorityFeePerGas)]);
     }
   });
 
-  test('queue: at boot the fees of any other send stay as they are, and a signing failure stops nothing', async () => {
-    const { db, again } = await interrupted();
-    const before = db.listPending();
+  test('queue: at boot a replacement an older version stored without its fees goes out again with them', async () => {
+    const { db, chain, again, fees } = await olderRow();
+    const row = db.listPending()[0];
+    chain.state.pending = row.nonce;
     await again.reconcile();
+    const next = chain.state.sent.at(-1);
+    assert.deepEqual([next.maxFeePerGas, next.maxPriorityFeePerGas], [fees.maxFeePerGas, fees.maxPriorityFeePerGas]);
+    assert.deepEqual([db.listPending()[0].hash, db.listPending()[0].hashes], [row.hashes[1], row.hashes]);
+  });
+
+  test('queue: a replacement that never reached the node is sent after the restart when the account cannot pay for a higher one', async () => {
+    const { db, cap, chain, again, lostOffer } = await neverArrived();
+    const wallet = chain.chains.get(CHAIN).walletClient;
+    const send = wallet.sendRawTransaction;
+    const sign = wallet.signTransaction;
+    let offer;
+    wallet.signTransaction = (t) => { offer = t.maxFeePerGas; return sign(t); };
+    wallet.sendRawTransaction = (a) => { if (offer > 10n * GWEI) throw refusal('insufficient funds for gas * price + value: balance 1'); return send(a); };
+    chain.state.block += 12n;
+    await again.tick();
+    assert.deepEqual(chain.state.sent.slice(1), [lostOffer]);
+    const row = db.listPending()[0];
+    assert.deepEqual([row.hash, row.hashes.length, row.attempts], [row.hashes[1], 2, 1]);
+    assert.equal(cap.status().spentDayWei, (21000n * 10n * GWEI).toString());
+  });
+
+  test('queue: a refused raise is taken back before the send goes out again, so a failure in between leaves no fee that is not reserved', async () => {
+    const { db, cap, chain, queue } = setup();
+    const reservation = cap.reserve(CHAIN, 21000n * GWEI);
+    await queue.enqueue(CHAIN, () => tx(0), { reservation });
+    const before = db.listPending()[0];
+    const wallet = chain.chains.get(CHAIN).walletClient;
+    const sign = wallet.signTransaction;
+    wallet.signTransaction = (t) => { wallet.signTransaction = async () => { throw new Error('unreachable'); }; return sign(t); };
+    chain.state.sendError = refusal('insufficient funds for gas * price + value: balance 1');
+    chain.state.block += 12n;
+    await queue.tick();
+    assert.deepEqual(db.listPending()[0], { ...before, sentBlock: chain.state.block.toString() });
+    assert.equal(cap.status().spentDayWei, (21000n * GWEI).toString());
+  });
+
+  test('queue: a raise whose reservation fails after it was written leaves no increase behind', async () => {
+    const { db, cap, chain, queue } = setup();
+    const reservation = cap.reserve(CHAIN, 21000n * GWEI);
+    await queue.enqueue(CHAIN, () => tx(0), { reservation });
+    const before = db.listPending();
+    const insert = db.insertSpend;
+    db.insertSpend = (e) => { insert.call(db, e); throw new Error('disk'); };
+    chain.state.block += 12n;
+    await queue.tick();
+    db.insertSpend = insert;
     assert.deepEqual(db.listPending(), before);
-    const older = await olderRow();
-    const kept = older.db.listPending();
-    older.chain.chains.get(CHAIN).walletClient.signTransaction = async () => { throw new Error('no key'); };
-    await older.again.reconcile();
-    assert.deepEqual(older.db.listPending(), kept);
+    assert.equal(chain.state.sent.length, 1);
+    assert.equal(cap.status().spentDayWei, (21000n * GWEI).toString());
+  });
+
+  test('queue: reconcile and a pass of the poll loop never run side by side, so neither writes back an older row', async () => {
+    const { db, chain, queue } = setup();
+    await queue.enqueue(CHAIN, () => tx(0));
+    const { publicClient } = chain.chains.get(CHAIN);
+    const count = publicClient.getTransactionCount;
+    let open;
+    const gate = new Promise((done) => { open = done; });
+    publicClient.getTransactionCount = async (a) => { await gate; return count(a); };
+    const boot = queue.reconcile();
+    chain.state.block += 12n;
+    const pass = queue.tick();
+    open();
+    await Promise.all([boot, pass]);
+    assert.equal((await boot).rebroadcast, 1);
+    assert.equal(chain.state.sent.length, 2, 'the pass did nothing beside it: a later one raises the send');
+    assert.equal(db.listPending()[0].hashes.length, 1);
+    chain.state.hang = true;
+    queue.tick();
+    await new Promise((done) => setImmediate(done));
+    const row = db.listPending()[0];
+    assert.equal(row.hashes.length, 2);
+    const beside = await Promise.race([queue.reconcile(), new Promise((done) => setTimeout(done, 200, 'still running'))]);
+    assert.deepEqual(beside, { mined: 0, replaced: 0, rebroadcast: 0 });
+    assert.deepEqual(db.listPending()[0], row);
   });
 
   test('queue: a request repeated while a replacement is on its way gets the hash the send keeps', async () => {
