@@ -8,7 +8,7 @@ import { createCap } from '../../src/cap.js';
 import { loadNetworks } from '../../src/config.js';
 import { openDb } from '../../src/db.js';
 import { createQueue } from '../../src/queue.js';
-import { createEns, ensCommitment, isValidLabel, parseEnsBody } from '../../src/sends/ens.js';
+import { createEns, ensCommitment, isValidLabel, parseEnsBody, revertName } from '../../src/sends/ens.js';
 import { COMMUNITY, SAFE, rawWallet, startStub, RELAYER_ACCOUNT } from '../helpers/stub.js';
 
 process.env.WEB3_ENABLED = 'true';
@@ -25,26 +25,29 @@ const registrarAbi = parseAbi([
   'function register(string label, address owner, bytes32 secret, address subregistry, address resolver, uint64 duration, address paymentToken, bytes32 referrer) returns (uint256)',
 ]);
 const tokenAbi = parseAbi(['function mint(address to, uint256 amount)', 'function approve(address spender, uint256 value) returns (bool)']);
+const ETH_REGISTRY = '0x8883AD83d864B980E4E59616064435a3E4e13Da0';
 const selectorOf = (tx) => tx.data.slice(0, 10);
 
 /** A chain for the job runner: reads answer from `o`, every send mines at once in its own block. */
 function ensChain(networkSet, o = {}) {
   const s = {
-    available: true, base: 8_000_000n, premium: 0n, minAge: 60n, tokenBalance: 10n ** 12n, owner: SAFE,
+    available: true, base: 8_000_000n, premium: 0n, minAge: 60n, tokenBalance: 10n ** 12n, owner: SAFE, mayRegister: true,
     sent: [], receipts: {}, reverted: new Set(), block: 500n, time: 1_700_000_000n, ...o,
   };
   const blockTime = new Map();
   let counter = 0;
   const publicClient = {
-    async readContract({ functionName }) {
+    async readContract({ address, functionName, args }) {
       if (functionName === 'isAvailable') return s.available;
       if (functionName === 'getRegisterPrice') return [s.base, s.premium];
       if (functionName === 'MIN_COMMITMENT_AGE') return s.minAge;
       if (functionName === 'balanceOf') return s.tokenBalance;
       if (functionName === 'findExactOwner') return s.owner;
+      if (functionName === 'ETH_REGISTRY') return ETH_REGISTRY;
+      if (functionName === 'hasRootRoles') { if (s.roleError) throw new Error('unreachable'); s.roleAsked = { address, args }; return s.mayRegister; }
       throw new Error(`unexpected read ${functionName}`);
     },
-    async estimateGas() { return 100000n; },
+    async estimateGas({ data }) { if (s.revert && data.startsWith(SELECTORS.register)) throw Object.assign(new Error('reverted'), { cause: { data: s.revert } }); return 100000n; },
     async estimateFeesPerGas() { return { maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 10n ** 8n }; },
     async getTransactionCount() { return 1 + counter; },
     async getBlockNumber() { return s.block; },
@@ -65,7 +68,7 @@ function ensChain(networkSet, o = {}) {
   return { state: s, chains: { get: (id) => (Number(id) === CHAIN && networkSet[String(CHAIN)] ? { publicClient, walletClient } : null) } };
 }
 
-function setup({ nets = networks, chain: chainOpts = {}, capWei } = {}) {
+function setup({ nets = networks, chain: chainOpts = {}, capWei, logger = quiet } = {}) {
   const db = openDb(':memory:');
   db.addGroup({ chainId: CHAIN, safe: SAFE, space: 'gov-vectors.eth', community: COMMUNITY });
   const cap = createCap({ db, caps: { dayWei: capWei ?? 10n ** 18n, monthWei: capWei ?? 10n ** 19n }, now: () => 1_700_000_000_000 });
@@ -73,7 +76,7 @@ function setup({ nets = networks, chain: chainOpts = {}, capWei } = {}) {
   const queue = createQueue({ db, chains: chain.chains, cap, address: ME, logger: quiet });
   const waits = [];
   const ens = createEns({
-    db, config: { address: ME, configured: true }, networks: nets, chains: chain.chains, cap, queue, logger: quiet,
+    db, config: { address: ME, configured: true }, networks: nets, chains: chain.chains, cap, queue, logger,
     wait: async (w) => { waits.push(w); }, pollMs: 1,
   });
   return { db, cap, chain, queue, ens, waits };
@@ -256,6 +259,38 @@ describe('ens job', () => {
     const job = poor.ens.job(res2.body.jobId).body;
     assert.equal(job.status, 'failed');
     assert.equal(job.error, 'payment_token_balance_too_low');
+  });
+
+  test('ens: a registrar that may no longer register names fails the job before anything is sent', async () => {
+    const { ens, chain } = setup({ chain: { mayRegister: false } });
+    const res = await ens.request(body());
+    await ens.idle();
+    assert.equal(ens.job(res.body.jobId).body.error, 'registrar_cannot_register');
+    assert.equal(chain.state.sent.length, 0);
+    assert.deepEqual(chain.state.roleAsked, { address: ETH_REGISTRY, args: [1n, net.ensRegistrar] });
+  });
+
+  test('ens: a failed read of that right does not stop the job', async () => {
+    const { ens } = setup({ chain: { roleError: true } });
+    const res = await ens.request(body());
+    await ens.idle();
+    assert.equal(ens.job(res.body.jobId).body.status, 'registered');
+  });
+
+  test('ens: a refused register step is logged with the contract\'s reason', async () => {
+    const warned = [];
+    const { ens, chain } = setup({ logger: { ...quiet, warn: (m) => warned.push(m) }, chain: { revert: `0x4b27a133${'0'.repeat(63)}0${'0'.repeat(63)}1${net.ensRegistrar.slice(2).toLowerCase().padStart(64, '0')}` } });
+    const res = await ens.request(body());
+    await ens.idle();
+    assert.equal(ens.job(res.body.jobId).body.error, 'register:simulation_failed');
+    assert.equal(chain.state.sent.length, 3);
+    assert.ok(warned.includes(`ens register ${CHAIN} gov-vectors cannot go out: EACUnauthorizedAccountRoles`), warned.join('\n'));
+  });
+
+  test('ens: an unknown error is named by its first four bytes, and no data says so', () => {
+    assert.equal(revertName({ cause: { cause: { data: '0xdeadbeef00' } } }), 'error 0xdeadbeef');
+    assert.equal(revertName({ cause: { data: { data: '0xdeadbeef' } } }), 'error 0xdeadbeef');
+    assert.equal(revertName(new Error('https://node.example/key')), 'no reason given');
   });
 
   test('ens: a reverted step fails the job with the step name and nothing later is sent', async () => {
