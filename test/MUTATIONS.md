@@ -12,7 +12,8 @@ mutations whose rules the service no longer has; M212-M222, M229-M239 and M279-M
 To check the table, run `node scripts/mutate.mjs --check` (every `find` occurs exactly once; runs no tests), then
 `npm run mutate -- --markdown` and compare its output with the table below. A full run takes about half an hour.
 
-The table below is one full run on Node 24.21.0 (major 24) with no network, against the source and tests of the commit that carries this file.
+The table below is one full run on Node 24.21.0 (major 24) with no network, against the commit that added M319, and after it
+M36 and M320 to M334 (the going rate), each run on its own on Node 24.21.0 against the commit that added them (617 tests pass).
 
 Baseline: 597 tests pass, 0 fail. Mutations: 289, caught: 289, survived: 0.
 
@@ -53,7 +54,7 @@ Baseline: 597 tests pass, 0 fail. Mutations: 289, caught: 289, survived: 0.
 | M33 | after broadcast | `src/sends/safeExec.js` | safe-exec: a recordSend failure after the broadcast is a 500 | 1 | after-broadcast: POST /send/safe-exec: recording the send fails after the broadcast: 202 with the hash, reservation held |
 | M34 | after broadcast | `src/sends/reality.js` | reality: a failure after the broadcast is 502 read_failed | 1 | after-broadcast: POST /send/reality/answer: storing the question fails after the broadcast: 202 with the hash, not 502 read_failed |
 | M35 | after broadcast | `src/sends/ens.js` | ens: a recordSend failure after the broadcast fails the job | 1 | ens: recording a send fails after its broadcast: the job goes on and keeps the hash |
-| M36 | reservation | `src/queue.js` | a fee bump is sent without extending the reservation | 6 | atomic-settle: a crash while a replaced send whose own receipt appeared is held again leaves it as it was; the next pass holds it once |
+| M36 | reservation | `src/queue.js` | a fee bump is sent without extending the reservation | 15 | atomic-settle: a crash while a replaced send whose own receipt appeared is held again leaves it as it was; the next pass holds it once |
 | M37 | reservation | `src/queue.js` | the row is stored after the broadcast, not before | 165 | after-broadcast: POST /send/safe-exec: recording the send fails after the broadcast: 202 with the hash, reservation held |
 | M38 | reservation | `src/sends/pipeline.js` | the reservation is given back after a send that may be live | 9 | after-broadcast: pipeline: recording the send fails after the broadcast: still ok, with the hash |
 | M39 | not sponsored | `config/networks.json` | Base Sepolia is sponsored again (the config flag is gone) | 7 | status: a chain whose RPC is down reads unreachable, never a zero balance |
@@ -307,3 +308,18 @@ Baseline: 597 tests pass, 0 fail. Mutations: 289, caught: 289, survived: 0.
 | M317 | early question | `src/questionTime.js` | question time: a question's bytes are not read exactly as the chain holds them | 1 | watcher: a question that is not, byte for byte, the module's question for a passed proposal is invalid: a standing yes is challenged with invalid, and its events name no proposal |
 | M318 | early question | `src/watcher.js` | watcher: on a move from an older relayer, the first scan starts at the look-back before the finalized block, not before the older cursor | 1 | watcher: on a move from an older relayer, the first scan starts at the older cursor minus the look-back, so no question asked since is skipped, and a wrong yes on it is challenged |
 | M319 | early question | `src/watcher.js` | watcher: a first scan with no cursor says nothing about how far back it looked | 1 | watcher: a first scan with no cursor at all says in one log line how far back it looked, and that older questions are not read |
+| M320 | going rate | `src/queue.js` | a replacement never offers the going rate, only an eighth more | 18 | queue: each fee of a replacement goes to the going rate when that is more than an eighth above the last offer, else up by the eighth |
+| M321 | going rate | `src/queue.js` | a stuck send is never sent again | 7 | queue: a stuck send is raised again while the going rate is above its offer, with one alert, and settles when it mines |
+| M322 | going rate | `src/queue.js` | a stuck send is raised without end, whatever the going rate | 1 | queue: a stuck send that offers the going rate, or whose rate cannot be read, goes out again unchanged |
+| M323 | going rate | `src/queue.js` | a stuck send that offers too small a tip is not raised | 1 | queue: a stuck send is raised when only its tip is under the going rate |
+| M324 | going rate | `src/queue.js` | a stuck send alerts again and is not raised | 7 | events: a send still stuck after the third fee bump is a send_stuck event in the feed, naming the Safe |
+| M325 | going rate | `src/queue.js` | a refused replacement is tried again on every pass | 2 | queue: a refused replacement leaves the send, its hashes and its reservation as they were, and is tried again after a full interval |
+| M326 | going rate | `src/queue.js` | a replacement's fees, block and attempt are stored only after the broadcast | 24 | atomic-settle: a crash between any two steps of a settlement leaves nothing half done; the next pass settles it once |
+| M327 | going rate | `src/queue.js` | a refused replacement keeps its increase of the reservation | 3 | queue: a refused replacement leaves the send, its hashes and its reservation as they were, and is tried again after a full interval |
+| M328 | going rate | `src/queue.js` | a refused replacement keeps its hash and fees | 3 | queue: a refused replacement leaves the send, its hashes and its reservation as they were, and is tried again after a full interval |
+| M329 | going rate | `src/queue.js` | a refusal by the cap is thrown through the transaction, which loses its event | 6 | cap-windows: a value-bearing send reserved in October and bumped in November: the bump is checked against November with the October reservation in it |
+| M330 | going rate | `src/queue.js` | the send takes a replacement's hash before the node has answered | 2 | queue: a stored replacement sent again at boot becomes the send's own hash |
+| M331 | going rate | `src/queue.js` | with no room in the cap nothing goes out, also when the node never had the last offer | 6 | cap-windows: a value-bearing send reserved in October and bumped in November: the bump is checked against November with the October reservation in it |
+| M332 | going rate | `src/queue.js` | a stored replacement sent again at boot does not become the send's own hash | 1 | queue: a stored replacement sent again at boot becomes the send's own hash |
+| M333 | going rate | `src/queue.js` | a replacement an older version stored without its fees leaves the send at the lower fees | 1 | queue: a replacement an older version stored without its fees gives the send those fees at boot, so the next raise is above it |
+| M334 | going rate | `src/queue.js` | every interrupted send is raised at boot, without checking its last stored hash | 4 | queue: a replacement that never reached the node is sent after the restart when the cap has no room for a higher one |

@@ -150,17 +150,27 @@ export function createCap({ db, caps = capsFromEnv({}), now = () => Date.now(), 
      * which already hold the unresolved reservation, and stored as its own open entry at this time: it is charged
      * to the window it was checked in. Throws CapReached and changes nothing when it does not fit.
      * A reservation already holding `wei` or more is left as it is. Only an unresolved reservation can be raised.
+     * `increase` is the id of the entry this call added, or null: undoIncrease() takes it back.
      */
     extend(id, wei, chainId = null) {
       if (typeof wei !== 'bigint' || wei < 0n) throw new TypeError('extend: wei must be a non-negative bigint');
       const entry = db.getSpend(id);
       if (!entry || entry.state !== 'open') throw new Error('reservation_missing');
       const held = db.spendParts(id).reduce((s, e) => s + e.wei, entry.wei);
-      if (wei <= held) return { ...entry, wei: held };
+      if (wei <= held) return { ...entry, wei: held, increase: null };
       const w = window();
       refuseOver(w, chainId ?? entry.chainId, wei - held);
-      db.insertSpend({ chainId: entry.chainId, at: w.t, wei: wei - held, kind: 'send', ref: `${entry.ref}:bump`, state: 'open', parentId: id });
-      return { ...entry, wei };
+      const increase = db.insertSpend({ chainId: entry.chainId, at: w.t, wei: wei - held, kind: 'send', ref: `${entry.ref}:bump`, state: 'open', parentId: id });
+      return { ...entry, wei, increase };
+    },
+
+    /**
+     * Take back one increase extend() added, when its replacement never went out (the node's exact refusal). The entry
+     * goes, so holding the reservation again later cannot bring it back.
+     * The reservation and its other increases stay: they cover the broadcasts that may be live.
+     */
+    undoIncrease(id) {
+      if (id !== null) db.deleteSpendIncrease(id);
     },
 
     /**

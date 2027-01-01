@@ -288,6 +288,7 @@ export function openDb(path) {
   const spendById = db.prepare(`SELECT ${SPEND} FROM spend WHERE id = ?`);
   const spendParts = db.prepare(`SELECT ${SPEND} FROM spend WHERE parent_id = ? AND state = 'open' ORDER BY id`);
   const settleSpend = db.prepare("UPDATE spend SET wei = ?, at = ?, state = 'settled' WHERE id = ?");
+  const deleteSpendIncrease = db.prepare("DELETE FROM spend WHERE id = ? AND parent_id IS NOT NULL AND state = 'open'");
   const deleteSpendParts = db.prepare('DELETE FROM spend WHERE parent_id = ?');
   const releaseSpend = db.prepare("UPDATE spend SET state = 'released' WHERE (id = ? OR parent_id = ?) AND state = 'open'");
   const reopenSpend = db.prepare("UPDATE spend SET state = 'open' WHERE (id = ? OR parent_id = ?) AND state = 'released'");
@@ -521,6 +522,10 @@ export function openDb(path) {
     settleSpend(id, wei, at) {
       settleSpend.run(wei.toString(), at, id);
       deleteSpendParts.run(id);
+    },
+    /** Delete one unresolved increase of a reservation; never a reservation, and never settled spend. */
+    deleteSpendIncrease(id) {
+      deleteSpendIncrease.run(id);
     },
     /** Give back an unresolved reservation and its increases. Settled spend is never given back. */
     releaseSpend(id) {
