@@ -279,16 +279,16 @@ transaction (the same hash, never a second transaction; for a stuck send, its la
 the relayer does not sponsor), a `confirming` send found reorged waits a full bump interval from the boot head, and one proven
 replaced at the finalized block (see "Spend caps") is marked `replaced` (stored as a `send_replaced` audit line
 with the consuming hash) and its reservation given back. Anything not proven stays for the poll loop. A send not
-mined after 12 blocks is resent with the same nonce and both fees raised: each by one eighth (rounded up, at least
-1 wei), or to the network's going rate (what a new send would offer) when that is more, each time within the spend cap
-(see "Spend caps"). After 3 raises a `send_stuck` event is stored (it reaches `GET /events`, with the Safe when the
-send was for a Group), and the send is marked `stuck`; if it then mines and a reorg takes it back, the same alert
-comes again. A stuck send still goes out again every 12 blocks, also after a restart: raised while it offers less than
-the going rate, otherwise as the identical transaction. So a fee that rose far above the first offer does not hold the
-nonces behind it for good, and a send whose fee is not the problem is not raised without end. A replacement's fees,
-hash and extra reservation are stored together before its broadcast, so the next one offers more than it in both fees
-also when a restart lost its answer. One the node refused leaves nothing behind (all of that is taken back), and
-another is tried after 12 more blocks.
+mined after 12 blocks is resent with the same nonce and both fees raised: each by one eighth (rounded up, at least 1
+wei), or to the network's going rate (what a new send would offer: twice the latest base fee, plus the tip) when that
+is more, each time within the spend cap (see "Spend caps"). After 3 raises a `send_stuck` event is stored (it reaches
+`GET /events`, with the Safe when the send was for a Group), and the send is marked `stuck`; if it then mines and a
+reorg takes it back, the same alert comes again. A stuck send still goes out again every 12 blocks, also after a
+restart: raised while it offers less than the going rate, otherwise as the identical transaction. So a fee that rose
+far above the first offer does not hold the nonces behind it for good, and a send whose fee is not the problem is not
+raised without end. A replacement's fees, hash and extra reservation are stored together before its broadcast, so the
+next one offers more than it in both fees also when a restart lost its answer. One the node refused leaves nothing
+behind (all of that is taken back), and another is tried after 12 more blocks.
 
 #### Reservation lifecycle
 

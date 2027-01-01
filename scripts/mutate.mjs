@@ -883,6 +883,9 @@ export const MUTATIONS = [
   { id: "M339", item: "going rate", file: "src/queue.js", rule: "the fees of an older version's replacement are not checked before it goes out at boot",
     find: "resend(clients, await recoverFees(clients, row))",
     replace: "resend(clients, row)" },
+  { id: "M340", item: "going rate", file: "src/chain.js", rule: "a send offers only the library's 1.2 times the base fee",
+    find: "      fees: { baseFeeMultiplier: BASE_FEE_HEADROOM },\n",
+    replace: "" },
 ];
 
 /** Leaf tests that failed, from node's TAP output (a suite's own "not ok" line is left out). */

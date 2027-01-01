@@ -13,7 +13,7 @@ To check the table, run `node scripts/mutate.mjs --check` (every `find` occurs e
 `npm run mutate -- --markdown` and compare its output with the table below. A full run takes about half an hour.
 
 The table below is one full run on Node 24.21.0 (major 24) with no network, against the commit that added M319, and after it
-M36, M65 and M320 to M339 (the going rate), each run on its own on Node 24.21.0 against the commit that added them (621 tests pass).
+M36, M65 and M320 to M339 (the going rate), each run on its own on Node 24.21.0 against the commit that added them (621 tests pass). M340 the same way, later (622 tests pass).
 
 Baseline: 597 tests pass, 0 fail. Mutations: 289, caught: 289, survived: 0.
 
@@ -328,3 +328,4 @@ Baseline: 597 tests pass, 0 fail. Mutations: 289, caught: 289, survived: 0.
 | M337 | going rate | `src/queue.js` | reconcile runs beside a pass of the poll loop | 1 | queue: reconcile and a pass of the poll loop never run side by side, so neither writes back an older row |
 | M338 | going rate | `src/queue.js` | the fees of an older version's replacement are not checked before a raise | 1 | queue: a replacement an older version stored without its fees gives the send those fees before its next raise, also when the first check fails |
 | M339 | going rate | `src/queue.js` | the fees of an older version's replacement are not checked before it goes out at boot | 1 | queue: at boot a replacement an older version stored without its fees goes out again with them |
+| M340 | going rate | `src/chain.js` | a send offers only the library's 1.2 times the base fee | 1 | chain: a send offers twice the latest base fee plus the tip, which lasts five blocks of the steepest rise |
