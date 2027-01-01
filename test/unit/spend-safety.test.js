@@ -102,7 +102,8 @@ describe('fee bumps stay inside the spend cap', () => {
       chain.state.block += 12n;
       await queue.tick();
     }
-    assert.equal(chain.state.sent.length, 1, 'no replacement went out: its maximum cost (1200 wei) is over the cap');
+    assert.equal(chain.state.sent.length, 5);
+    for (const t of chain.state.sent) assert.equal(serialize(t), serialize(chain.state.sent[0]), 'only the same transaction again: a replacement (1200 wei at most) is over the cap');
     assert.equal(spent(cap), 1000n, 'spend never passes the cap');
     const row = db.listPending()[0];
     assert.equal(row.status, 'pending');
@@ -118,13 +119,15 @@ describe('fee bumps stay inside the spend cap', () => {
     await queue.enqueue(CHAIN, () => tx(), { reservation });
     chain.state.block += 12n;
     await queue.tick();
-    assert.equal(chain.state.sent.length, 1, '1100 reserved + 200 more for the bump would be 1300 > 1200: no bump');
+    assert.equal(chain.state.sent.length, 2);
+    assert.equal(serialize(chain.state.sent[1]), serialize(chain.state.sent[0]), '1100 reserved + 200 more for the bump would be 1300 > 1200: no bump, the same transaction again');
     assert.equal(spent(cap), 1100n);
 
     cap.release(other);
+    chain.state.block += 12n;
     await queue.tick();
-    assert.equal(chain.state.sent.length, 2, 'room again: the bump goes out');
-    const bumped = chain.state.sent[1];
+    assert.equal(chain.state.sent.length, 3, 'room again: the bump goes out');
+    const bumped = chain.state.sent[2];
     assert.equal(bumped.maxFeePerGas, bumpFee(10n));
     assert.equal(spent(cap), maxCost(bumped), 'the reservation now covers the replacement: 100 x 12 = 1200');
     assert.equal(db.listPending()[0].attempts, 1);

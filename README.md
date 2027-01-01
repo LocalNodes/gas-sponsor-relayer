@@ -228,8 +228,12 @@ and window: the event names the time the send could fit again, and further refus
   and reconcile leave the send alone, and a refusal deletes the row only while it is still exactly that first
   broadcast. An older broadcast's answer never deletes or overwrites newer state.
 - A fee bump first checks the replacement's extra maximum cost against both current windows and stores it as its
-  own `open` entry at that time. If the cap has no room, nothing is sent: the send waits as it is (a `cap_reached`
-  event, as for any refusal) and is bumped once the cap has room. A send never runs over the cap.
+  own `open` entry at that time. If the cap has no room (a `cap_reached` event, as for any
+  refusal), or the node refuses the raise, the send goes out again at the fees it already holds money for, and a raise
+  is tried again 12 blocks later. A send never runs over the cap.
+- A restart can come after a replacement is stored and before the node has it. The send then goes out again with
+  those fees, or higher ones, at the next raise (at boot, when the node holds neither transaction). Rows that an
+  older version left with a replacement's hash but not its fees get those fees before they are sent again.
 - A send's reservation is given back (the send is marked `replaced`, `not_sent` on `GET /sends/:hash`) only with
   proof that none of its broadcasts can ever mine, read on the one proof endpoint (the first RPC URL) in one pass:
   the relayer's nonce count at the `finalized` block is past the send's nonce, and the relayer's transaction with
@@ -275,17 +279,24 @@ transaction (the same hash, never a second transaction; for a stuck send, its la
 the relayer does not sponsor), a `confirming` send found reorged waits a full bump interval from the boot head, and one proven
 replaced at the finalized block (see "Spend caps") is marked `replaced` (stored as a `send_replaced` audit line
 with the consuming hash) and its reservation given back. Anything not proven stays for the poll loop. A send not
-mined after 12 blocks is resent with the same nonce and both fees raised by one eighth (rounded up, at least 1
-wei), at most 3 times, each time within the spend cap (see "Spend caps"); after that a `send_stuck` event is
-stored (it reaches `GET /events`, with the Safe when the send was for a Group) and the send is marked `stuck`.
+mined after 12 blocks is resent with the same nonce and both fees raised: each by one eighth (rounded up, at least
+1 wei), or to the network's going rate (what a new send would offer) when that is more, each time within the spend cap
+(see "Spend caps"). After 3 raises a `send_stuck` event is stored (it reaches `GET /events`, with the Safe when the
+send was for a Group), and the send is marked `stuck`; if it then mines and a reorg takes it back, the same alert
+comes again. A stuck send still goes out again every 12 blocks, also after a restart: raised while it offers less than
+the going rate, otherwise as the identical transaction. So a fee that rose far above the first offer does not hold the
+nonces behind it for good, and a send whose fee is not the problem is not raised without end. A replacement's fees,
+hash and extra reservation are stored together before its broadcast, so the next one offers more than it in both fees
+also when a restart lost its answer. One the node refused leaves nothing behind (all of that is taken back), and
+another is tried after 12 more blocks.
 
 #### Reservation lifecycle
 
 | Send status | Its reservation | Leaves this status when |
 |---|---|---|
 | (no row yet) | **held** from `cap.reserve`, before signing | the row is stored, before the broadcast; or the node's exact refusal (or a refusal before any broadcast) releases it |
-| `pending` | **held**, the maximum, raised by each fee bump | a receipt of one of its own hashes is on the proof endpoint and bound to its transaction (`confirming`); or the proof shows another transaction took its nonce (`replaced`); or 3 bumps ran out (`stuck`) |
-| `stuck` | **held** | the same as `pending`, without more bumps |
+| `pending` | **held**, the maximum, raised by each fee bump | a receipt of one of its own hashes is on the proof endpoint and bound to its transaction (`confirming`); or the proof shows another transaction took its nonce (`replaced`); or it had no receipt 12 blocks after its third bump (`stuck`) |
+| `stuck` | **held**, raised by each further fee bump | its own receipt (`confirming`) or the proof (`replaced`), as for `pending` |
 | `confirming` (`mined`, `finalized: false` on `GET /sends/:hash`) | **held**, the whole maximum | its receipt's block is finalized, on the finalized chain, and still lists the transaction as the receipt says: **settled** to the real cost (`mined`); or the receipt is gone, names another block, or another block holds that height: back to `pending`, still held (`send_reorged`); while the block and the receipt disagree about the transaction it stays `confirming`, held |
 | `mined` (`finalized: true`) | **settled**: the real cost, counted by the time it settled | never |
 | `replaced` (`not_sent`) | **released** | one of its own hashes shows a receipt bound to its transaction after all: **held** again, whole, as `confirming` (`send_release_reversed`). It never settles while the finalized chain names the other transaction: it stays held and is listed in `GET /ops/recheck` |
@@ -326,8 +337,8 @@ Any hash a send has had (the first broadcast or a fee bump), in any letter case.
 { "hash": "0x...", "chainId": 11155111, "nonce": 12, "status": "not_sent", "stuck": false, "hashes": ["0x..."], "consumedBy": "0x...", "consumedBlock": "7712345" }
 ```
 
-- `pending`: still waiting. `stuck: true` means the fee bumps ran out and the organizers were alerted
-  (`send_stuck`); it is still waiting.
+- `pending`: still waiting. `stuck: true` means it did not mine after three fee bumps and the organizers were alerted
+  (`send_stuck`); it is still waiting, and still sent again.
 - `mined`: `minedHash`, one of `hashes`, mined. Read its receipt from the chain for the outcome (a revert also
   mines). `finalized` is `false` while that receipt's block is not finalized: a reorg can still put
   the send back to `pending`, and the cap still holds its maximum. It is `true` once the block is finalized and the

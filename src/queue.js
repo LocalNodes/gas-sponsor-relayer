@@ -3,8 +3,9 @@
 // The queue owns the nonce: it hands them out in request order, one send at a time per chain, and
 // passes the nonce and both fees explicitly to the wallet client. Every send is stored in the
 // `pending` table. A poll loop looks for receipts, records the real cost in the cap ledger and
-// resends a stuck send with the same nonce and fees raised by 9/8 (the nodes' minimum bump for a
-// replacement is 10%), at most three times; after that an alert event is stored.
+// resends a waiting send with the same nonce and both fees raised: each by 9/8 (the nodes' minimum bump for a
+// replacement is 10%), or to the network's going rate when that is more. After three such raises an alert event is
+// stored and the send is `stuck`; from then on it is raised only while it offers less than the going rate.
 // Fees are BigInt wei throughout. `onMined(row, receipt)` is called once for each send that mines.
 //
 // Spend safety. A broadcast never exists without a `pending` row and a held reservation:
@@ -17,7 +18,13 @@
 // - One broadcast at a time per send: while one is on its way, the row is not bumped, resent or resolved, and
 //   an older broadcast's answer never deletes newer state of the row.
 // - A fee bump first extends the reservation to the replacement's maximum cost (gas limit x
-//   maxFeePerGas + value). When the cap has no room, nothing is sent and the send waits as it is.
+//   maxFeePerGas + value). When the cap has no room, the send goes out again at the fees it already holds money for:
+//   the node may never have had that transaction (a restart or a lost answer), and it costs nothing more. A
+//   replacement's increase, hash, fees, block and attempt are stored in one transaction, after signing and before its
+//   broadcast. So the row's fees are the most any broadcast of the send may have offered, also after a restart that
+//   lost an answer, and the next raise is above all of them in both fees. The row's own hash changes only once the
+//   answer is in.
+//   When the node refuses a new replacement, nothing went out: all of it is taken back, in one transaction.
 // - A receipt of one of the send's own hashes makes it `confirming`: its whole reservation stays
 //   held, it is never bumped or rebroadcast, and every pass reads its receipt and the block at that height again on
 //   the proof endpoint. When the receipt is gone or another block holds that height, it goes back to pending, its
@@ -35,7 +42,9 @@
 //   leaves the send unresolved, its reservation held.
 // - A `replaced` send is still looked up under its own hashes; a late receipt holds its whole reservation again and
 //   makes it confirming, so the real cost is settled at finality.
-// - A `stuck` send stays in reconcile and resolves only as above, from the chain.
+// - A `stuck` send stays in reconcile and in the poll loop, and resolves only as above, from the chain. It is still
+//   sent again every bump interval, so a fee that rose far above its offer does not hold the nonces behind it for
+//   good: at the going rate (within the cap) when it offers less, else unchanged, for a node that dropped it.
 
 import { keccak256 } from 'viem';
 import { CapReached } from './cap.js';
@@ -53,6 +62,24 @@ const KEPT_BLOCKS = 50_000;
 export function bumpFee(fee) {
   const up = (fee * 1125n + 999n) / 1000n;
   return up > fee ? up : fee + 1n;
+}
+
+/** True when the network's going rate `going` ({maxFeePerGas, maxPriorityFeePerGas}) is more than `fees` offers. */
+export function underGoingRate(fees, going) {
+  return going.maxFeePerGas > fees.maxFeePerGas || going.maxPriorityFeePerGas > fees.maxPriorityFeePerGas;
+}
+
+/**
+ * The fees of a replacement: each one raised by an eighth, or the network's going rate when that is more. Both always
+ * rise by an eighth or more, which is what a node asks of a replacement. `going` is null when it could not be read:
+ * the eighth alone.
+ */
+export function raisedFees(fees, going) {
+  const raise = (k) => {
+    const up = bumpFee(fees[k]);
+    return going !== null && going[k] > up ? going[k] : up;
+  };
+  return { maxFeePerGas: raise('maxFeePerGas'), maxPriorityFeePerGas: raise('maxPriorityFeePerGas') };
 }
 
 const KNOWN = /already known|known transaction|already imported/i;
@@ -577,25 +604,96 @@ export function createQueue({
   }
 
   /**
-   * Broadcast the row's transaction again with `fees`. The new hash is stored before the broadcast.
-   * Returns { outcome, hash, row, error? }; outcome is 'sent' or one of broadcastOutcome's.
+   * Broadcast the row's transaction again, with the fees of `next`. `next` is what the row becomes: it is stored before
+   * the broadcast with the new hash among its hashes, in one transaction with the increase of the reservation to the
+   * transaction's maximum cost. The row keeps its own `hash` until the caller has the answer.
+   * Returns { outcome, hash, row, isNew, increase, error? }: outcome is 'sent', one of broadcastOutcome's, or 'capped'
+   * (the cap has no room: nothing stored or sent); `row` is the row as stored; `isNew` is whether this transaction was
+   * not among the send's hashes before; `increase` is the ledger entry added, or null. Throws only before the broadcast,
+   * with nothing stored.
    */
-  async function resend(clients, row, fees) {
+  async function resend(clients, row, next = row) {
     const serializedTransaction = await sign(clients.walletClient, {
-      to: row.to, data: row.data, value: BigInt(row.value), gas: BigInt(row.gas), ...fees, nonce: row.nonce,
+      to: row.to, data: row.data, value: BigInt(row.value), gas: BigInt(row.gas),
+      maxFeePerGas: BigInt(next.maxFeePerGas), maxPriorityFeePerGas: BigInt(next.maxPriorityFeePerGas), nonce: row.nonce,
     });
     const hash = keccak256(serializedTransaction);
-    let stored = row;
-    if (!row.hashes.includes(hash)) {
-      stored = { ...row, hashes: [...row.hashes, hash] };
-      db.updatePending(row.id, stored);
-    }
+    const isNew = !row.hashes.includes(hash);
+    const stored = isNew ? { ...next, hashes: [...row.hashes, hash] } : next;
+    let increase = null;
+    let capped = null;
+    db.atomically(() => {
+      // Sent again as it is: its maximum is reserved already. A send queued without a reservation has no ledger entry to
+      // extend; every route reserves before it queues.
+      if (next !== row && row.spendId !== null) {
+        try {
+          ({ increase } = cap.extend(row.spendId, BigInt(row.gas) * BigInt(next.maxFeePerGas) + BigInt(row.value), row.chainId));
+        } catch (e) {
+          // Only this one is caught here: the cap refused before it wrote anything, and its cap_reached event must stay
+          // stored. Any other failure goes through the transaction, which takes back what was written.
+          if (!(e instanceof CapReached)) throw e;
+          capped = e;
+          return;
+        }
+      }
+      if (stored !== row) db.updatePending(row.id, stored);
+    });
+    const out = { hash, row: stored, isNew, increase };
+    if (capped) return { ...out, outcome: 'capped', row, error: capped };
     try {
       await clients.walletClient.sendRawTransaction({ serializedTransaction });
-      return { outcome: 'sent', hash, row: stored };
+      return { ...out, outcome: 'sent' };
     } catch (e) {
-      return { outcome: broadcastOutcome(e), hash, row: stored, error: e };
+      return { ...out, outcome: broadcastOutcome(e), error: e };
     }
+  }
+
+  /**
+   * A version before this one stored a replacement's hash before its broadcast, but its fees only after the answer. A
+   * restart between the two left a row whose fees are one eighth below what may be live, so the next raise could be
+   * refused for good. Such a row takes the fees of that replacement, which its reservation already covers. The
+   * signature is the proof: one eighth more must give exactly the last stored hash. Any other row stays as it is.
+   * Checked before every resend, not once at boot: signing reads the chain id from the node, so it can fail, and then
+   * nothing may be raised yet. Returns the row to go on with.
+   */
+  async function recoverFees(clients, row) {
+    const last = row.hashes.at(-1);
+    if (last === undefined || last === row.hash) return row;
+    const fees = raisedFees({ maxFeePerGas: BigInt(row.maxFeePerGas), maxPriorityFeePerGas: BigInt(row.maxPriorityFeePerGas) }, null);
+    const signed = await sign(clients.walletClient, {
+      to: row.to, data: row.data, value: BigInt(row.value), gas: BigInt(row.gas), ...fees, nonce: row.nonce,
+    });
+    if (keccak256(signed) !== last) return row;
+    db.updatePending(row.id, { ...row, ...fees });
+    return db.getPending(row.id);
+  }
+
+  /**
+   * A waiting send's turn in the poll loop: raised, or sent again as it is when it is stuck and offers the going rate
+   * already (its fee is not what holds it then). When the raise cannot go out (no room in the cap, or the node refused
+   * it, for instance because the account is too low), the send goes out again as it is: that is reserved, and the node
+   * may never have had it (a restart or a lost answer). Returns resend()'s answer for the last broadcast, and `raised`.
+   */
+  async function resendOrRaise(clients, row, going, block) {
+    const offered = { maxFeePerGas: BigInt(row.maxFeePerGas), maxPriorityFeePerGas: BigInt(row.maxPriorityFeePerGas) };
+    const asItIs = { ...row, sentBlock: block };
+    if (row.status !== 'stuck' || (going !== null && underGoingRate(offered, going))) {
+      const r = await resend(clients, row, { ...asItIs, ...raisedFees(offered, going), attempts: row.attempts + 1 });
+      if (r.outcome === 'capped') {
+        logger.warn(`fee bump of nonce ${row.nonce} on ${row.chainId} waits: spend cap (${r.error.limit}) reached until ${r.error.until}`);
+      } else if (r.outcome === 'refused' && r.isNew) {
+        logger.warn(`fee bump of nonce ${row.nonce} on ${row.chainId} refused: ${r.error.shortMessage ?? r.error.name}`);
+        // Nothing of it went out: the send is what it was before. A transaction already among its hashes may be live
+        // whatever the node says now, so it stays.
+        db.atomically(() => {
+          db.updatePending(row.id, asItIs);
+          cap.undoIncrease(r.increase);
+        });
+      } else {
+        return { ...r, raised: true };
+      }
+    }
+    return { ...(await resend(clients, row, asItIs)), raised: false };
   }
 
   /**
@@ -624,6 +722,63 @@ export function createQueue({
     } finally {
       ticking = false;
     }
+  }
+
+  /** The work of reconcile(), one row after the other. */
+  async function reconcileRows(out) {
+    // Stuck sends too: they resolve only from the chain, like any other. Confirming sends too:
+    // they settle at finality, or go back to pending on a reorg.
+    const waiting = (s) => s === 'pending' || s === 'stuck' || s === 'confirming';
+    const rows = db.listPending().filter((r) => waiting(r.status));
+    const passes = new Map();
+    // The head per chain, read once: a send found reorged here waits a full bump interval from now.
+    // Unreadable: null, and the send keeps its own first block.
+    const heads = new Map();
+    for (const listed of rows) {
+      // Read again: an earlier step may have changed or deleted the row.
+      const row = db.getPending(listed.id);
+      if (!row || busy.has(row.id) || !waiting(row.status)) continue;
+      const clients = chains.get(row.chainId);
+      if (!clients?.walletClient) continue;
+      const { publicClient } = clients;
+      if (!passes.has(row.chainId)) {
+        passes.set(row.chainId, proofPass(clients, row.chainId));
+        heads.set(row.chainId, await publicClient.getBlockNumber({ cacheTime: 0 }).catch(() => null));
+      }
+      const head = heads.get(row.chainId);
+      if (row.status === 'confirming') {
+        // Its own transaction mined: never rebroadcast, only confirmed or found reorged.
+        if ((await resolve(publicClient, row, passes.get(row.chainId), head)) === 'mined') out.mined += 1;
+        continue;
+      }
+      const [latest, pending] = await Promise.all([
+        publicClient.getTransactionCount({ address, blockTag: 'latest' }),
+        publicClient.getTransactionCount({ address, blockTag: 'pending' }),
+      ]);
+      if (row.nonce < latest) {
+        // Mined, replaced (proven at the finalized block), or kept for the poll loop to decide.
+        const r = await resolve(publicClient, row, passes.get(row.chainId), head);
+        if (r === 'mined') out.mined += 1;
+        if (r === 'replaced') out.replaced += 1;
+      } else if (row.nonce >= pending && clients.sponsored !== false) {
+        // The node no longer holds it: the last stored transaction goes out again, as it was signed before. For a stuck
+        // send that is its last replacement, which its reservation already covers. Never on a chain the relayer
+        // does not sponsor: there a stored send is held read-only, its reservation kept.
+        try {
+          const r = await holding(row.id, async () => resend(clients, await recoverFees(clients, row)));
+          if (r === null) continue;
+          if (r.outcome === 'refused') logger.warn(`reconcile: rebroadcast of nonce ${row.nonce} on ${row.chainId} failed: ${r.error.shortMessage ?? r.error.name}`);
+          else {
+            // From now on the send is this transaction: a restart may have come before its first answer.
+            db.updatePending(row.id, { ...r.row, hash: r.hash });
+            out.rebroadcast += 1;
+          }
+        } catch (e) {
+          logger.warn(`reconcile: rebroadcast of nonce ${row.nonce} on ${row.chainId} failed: ${e.shortMessage ?? e.name}`);
+        }
+      }
+    }
+    return out;
   }
 
   return {
@@ -686,55 +841,14 @@ export function createQueue({
      */
     async reconcile() {
       const out = { mined: 0, replaced: 0, rebroadcast: 0 };
-      // Stuck sends too: they resolve only from the chain, like any other. Confirming sends too:
-      // they settle at finality, or go back to pending on a reorg.
-      const waiting = (s) => s === 'pending' || s === 'stuck' || s === 'confirming';
-      const rows = db.listPending().filter((r) => waiting(r.status));
-      const passes = new Map();
-      // The head per chain, read once: a send found reorged here waits a full bump interval from now.
-      // Unreadable: null, and the send keeps its own first block.
-      const heads = new Map();
-      for (const listed of rows) {
-        // Read again: an earlier step may have changed or deleted the row.
-        const row = db.getPending(listed.id);
-        if (!row || busy.has(row.id) || !waiting(row.status)) continue;
-        const clients = chains.get(row.chainId);
-        if (!clients?.walletClient) continue;
-        const { publicClient } = clients;
-        if (!passes.has(row.chainId)) {
-          passes.set(row.chainId, proofPass(clients, row.chainId));
-          heads.set(row.chainId, await publicClient.getBlockNumber({ cacheTime: 0 }).catch(() => null));
-        }
-        const head = heads.get(row.chainId);
-        if (row.status === 'confirming') {
-          // Its own transaction mined: never rebroadcast, only confirmed or found reorged.
-          if ((await resolve(publicClient, row, passes.get(row.chainId), head)) === 'mined') out.mined += 1;
-          continue;
-        }
-        const [latest, pending] = await Promise.all([
-          publicClient.getTransactionCount({ address, blockTag: 'latest' }),
-          publicClient.getTransactionCount({ address, blockTag: 'pending' }),
-        ]);
-        if (row.nonce < latest) {
-          // Mined, replaced (proven at the finalized block), or kept for the poll loop to decide.
-          const r = await resolve(publicClient, row, passes.get(row.chainId), head);
-          if (r === 'mined') out.mined += 1;
-          if (r === 'replaced') out.replaced += 1;
-        } else if (row.nonce >= pending && clients.sponsored !== false) {
-          // The node no longer holds it: the identical signed transaction goes out again (same hash). For a stuck
-          // send that is its last replacement, which its reservation already covers. Never on a chain the relayer
-          // does not sponsor: there a stored send is held read-only, its reservation kept.
-          try {
-            const r = await holding(row.id, () => resend(clients, row, { maxFeePerGas: BigInt(row.maxFeePerGas), maxPriorityFeePerGas: BigInt(row.maxPriorityFeePerGas) }));
-            if (r === null) continue;
-            if (r.outcome === 'refused') logger.warn(`reconcile: rebroadcast of nonce ${row.nonce} on ${row.chainId} failed: ${r.error.shortMessage ?? r.error.name}`);
-            else out.rebroadcast += 1;
-          } catch (e) {
-            logger.warn(`reconcile: rebroadcast of nonce ${row.nonce} on ${row.chainId} failed: ${e.shortMessage ?? e.name}`);
-          }
-        }
+      // Never beside a pass of the poll loop: each would write back a row the other had changed meanwhile.
+      if (ticking) return out;
+      ticking = true;
+      try {
+        return await reconcileRows(out);
+      } finally {
+        ticking = false;
       }
-      return out;
     },
 
     /** One pass of the poll loop: receipts, fee bumps and alerts. */
@@ -758,6 +872,15 @@ export function createQueue({
             continue;
           }
           const proof = proofPass(clients, chainId);
+          // What a new send would offer now, read at most once per pass. Null when the read fails.
+          let rate;
+          const goingRate = () => {
+            rate ??= (async () => {
+              const { maxFeePerGas, maxPriorityFeePerGas } = await publicClient.estimateFeesPerGas();
+              return typeof maxFeePerGas === 'bigint' && typeof maxPriorityFeePerGas === 'bigint' ? { maxFeePerGas, maxPriorityFeePerGas } : null;
+            })().catch(() => null);
+            return rate;
+          };
           for (const listed of list) {
             // A row with a broadcast on its way is left alone: its answer may still change it. The row is read again
             // here, so a first broadcast answered (or a row deleted) while this pass waited is never acted on stale.
@@ -768,27 +891,18 @@ export function createQueue({
             // A chain the relayer does not sponsor (chain.js): receipts and the proof run above, but nothing is bumped
             // or sent again; the send keeps its reservation until the chain resolves it.
             if (clients.sponsored === false) continue;
-            if (row.status !== 'pending' || block - BigInt(row.sentBlock) < bumpAfterBlocks) continue;
-            if (row.attempts >= maxBumps) {
+            const stuck = row.status === 'stuck';
+            if ((row.status !== 'pending' && !stuck) || block - BigInt(row.sentBlock) < bumpAfterBlocks) continue;
+            if (!stuck && row.attempts >= maxBumps) {
               db.updatePending(row.id, { ...row, status: 'stuck' });
               events.add('send_stuck', { chainId, safe: row.safe ?? null, detail: { nonce: row.nonce, hash: row.hash, attempts: row.attempts, kind: row.kind } });
               logger.warn(`ALERT send stuck on ${chainId}: nonce ${row.nonce} after ${row.attempts} fee bumps`);
               continue;
             }
-            const fees = { maxFeePerGas: bumpFee(BigInt(row.maxFeePerGas)), maxPriorityFeePerGas: bumpFee(BigInt(row.maxPriorityFeePerGas)) };
-            // The replacement may cost up to its own maximum: the reservation must cover that first.
-            // A send queued without a reservation has no ledger entry to extend; every route reserves before it queues.
-            if (row.spendId !== null) {
-              try {
-                cap.extend(row.spendId, BigInt(row.gas) * fees.maxFeePerGas + BigInt(row.value), chainId);
-              } catch (e) {
-                logger.warn(`fee bump of nonce ${row.nonce} on ${chainId} waits: ${e instanceof CapReached ? `spend cap (${e.limit}) reached until ${e.until}` : e.message}`);
-                continue;
-              }
-            }
+            const going = await goingRate();
             let r;
             try {
-              r = await holding(row.id, () => resend(clients, row, fees));
+              r = await holding(row.id, async () => resendOrRaise(clients, await recoverFees(clients, row), going, block));
             } catch (e) {
               logger.warn(`resend of nonce ${row.nonce} on ${chainId} failed before the broadcast: ${e.shortMessage ?? e.name}`);
               continue;
@@ -799,8 +913,8 @@ export function createQueue({
               continue;
             }
             // Sent, or possibly live: from now on the send is this replacement.
-            db.updatePending(row.id, { ...r.row, hash: r.hash, ...fees, sentBlock: block, attempts: row.attempts + 1 });
-            logger.info(`resent nonce ${row.nonce} on ${chainId} with fees raised (attempt ${row.attempts + 1})`);
+            db.updatePending(row.id, { ...r.row, hash: r.hash });
+            logger.info(`resent nonce ${row.nonce} on ${chainId} ${r.raised ? `with fees raised (attempt ${r.row.attempts})` : 'unchanged'}`);
           }
         }
       } finally {

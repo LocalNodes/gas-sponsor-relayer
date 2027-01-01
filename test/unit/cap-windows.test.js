@@ -111,7 +111,7 @@ describe('fee bumps across boundaries, through the queue', () => {
     clock.t = NOV2;
     tight.node.state.block += 12n;
     await tight.queue.tick();
-    assert.equal(tight.node.state.sent.length, 1, 'no bump: 1,500 live in November + 200 more would pass 1,600');
+    assert.deepEqual(tight.node.state.sent.map((t) => t.maxFeePerGas), [10n, 10n], 'no bump, the same transaction again: 1,500 live in November + 200 more would pass 1,600');
     assert.equal(spentMonth(tight.cap), 1500n);
 
     const roomy = setup({ dayWei: 10n ** 9n, monthWei: 1700n, clock: { t: OCT31 } });
