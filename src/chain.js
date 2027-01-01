@@ -4,6 +4,12 @@
 import { createPublicClient, createWalletClient, defineChain, fallback, http } from 'viem';
 import { chainIsConfigured, chainIsSponsored } from './config.js';
 
+// A new send and every raise offer this many times the latest base fee, plus the tip (viem's own default is 1.2). The
+// base fee can rise by an eighth per block, so 1.2 times is too little after two full blocks: an answer a block or two
+// old can miss the very next one. Twice lasts five. A block charges only its own base fee and the tip: the rest is held
+// against the spend cap until the receipt, never spent.
+export const BASE_FEE_HEADROOM = 2;
+
 export function createChains({ config, networks }) {
   const clients = new Map();
 
@@ -15,6 +21,7 @@ export function createChains({ config, networks }) {
       name: entry.name ?? String(chainId),
       nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
       rpcUrls: { default: { http: urls } },
+      fees: { baseFeeMultiplier: BASE_FEE_HEADROOM },
     });
     // Reads may fall back from one URL to the next.
     const transport = urls.length === 1 ? http(urls[0]) : fallback(urls.map((u) => http(u)));
