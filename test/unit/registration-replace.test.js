@@ -95,7 +95,7 @@ describe('registration: replacing the space', () => {
   });
 
   test('a name job that failed before its register send does not block the replacement', async () => {
-    for (const error of ['register:name_taken', 'register:unreadable', 'register:price_changed', 'commit:reverted', 'approve:cap_reached', 'mint:send_failed', 'wait:read_failed', 'price:unreadable', 'balance:unreadable', 'payment_token_balance_too_low', 'chain_not_available']) {
+    for (const error of ['register:name_taken', 'register:unreadable', 'register:price_changed', 'commit:reverted', 'approve:cap_reached', 'mint:send_failed', 'wait:read_failed', 'price:unreadable', 'balance:unreadable', 'payment_token_balance_too_low', 'chain_not_available', 'registrar_cannot_register']) {
       const s = await startStub({ groups: [{ chainId: CHAIN, safe: SAFE, space: OLD }], chainsOpts: { readResult: reads() } });
       try {
         seedJob(s.db, 'old-name', 'failed', error);

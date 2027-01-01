@@ -10,7 +10,7 @@
 // Refusals happen before anything is sent: a label that fails the ENSIP-15 subset, a network without ENS,
 // an owner that is not a registered Safe, a label that is not the Safe's registered space, a taken name.
 import { randomBytes } from 'node:crypto';
-import { encodeAbiParameters, encodeFunctionData, getAddress, isAddress, keccak256, parseAbi, toHex, zeroAddress, zeroHash } from 'viem';
+import { decodeErrorResult, encodeAbiParameters, encodeFunctionData, getAddress, isAddress, keccak256, parseAbi, toHex, zeroAddress, zeroHash } from 'viem';
 import { normalize, packetToBytes } from 'viem/ens';
 import { build, SELECTORS } from '../allowlist.js';
 import { CapReached } from '../cap.js';
@@ -28,7 +28,12 @@ const registrarAbi = parseAbi([
   'function isAvailable(string label) view returns (bool)',
   'function getRegisterPrice(string label, uint64 duration, address paymentToken) view returns (uint256 base, uint256 premium)',
   'function MIN_COMMITMENT_AGE() view returns (uint256)',
+  'function ETH_REGISTRY() view returns (address)',
 ]);
+// The registrar can only register a name while it holds this role on the .eth registry. ENS takes it away from a
+// registrar it replaces, which otherwise answers every read as before.
+const registryAbi = parseAbi(['function hasRootRoles(uint256 roleBitmap, address account) view returns (bool)']);
+const ROLE_REGISTRAR = 1n;
 const tokenAbi = parseAbi([
   'function mint(address to, uint256 amount)',
   'function approve(address spender, uint256 value) returns (bool)',
@@ -77,6 +82,7 @@ export function parseEnsBody(body) {
 const STEPS_BEFORE_REGISTER = new Set(['price', 'balance', 'mint', 'approve', 'commit', 'wait']);
 const FAILED_BEFORE_REGISTER_SEND = new Set([
   'chain_not_available',
+  'registrar_cannot_register',
   'payment_token_balance_too_low',
   'register:name_taken',
   'register:unreadable',
@@ -99,6 +105,28 @@ export function nameJobStarted(job) {
   if (FAILED_BEFORE_REGISTER_SEND.has(error)) return false;
   const step = error.includes(':') ? error.slice(0, error.indexOf(':')) : null;
   return !(step !== null && STEPS_BEFORE_REGISTER.has(step));
+}
+
+const errorsAbi = parseAbi([
+  'error EACUnauthorizedAccountRoles(uint256 resource, uint256 roleBitmap, address account)',
+  'error CommitmentTooNew(bytes32 commitment, uint64 validFrom, uint64 blockTimestamp)',
+  'error CommitmentTooOld(bytes32 commitment, uint64 validTo, uint64 blockTimestamp)',
+  'error NameNotAvailable(string label)',
+]);
+
+/** Why a step's estimate failed, for the log: a known error's name, or the first four bytes of the contract's answer. */
+export function revertName(error) {
+  let data = null;
+  for (let e = error, n = 0; e && n < 10; e = e.cause, n += 1) {
+    const d = typeof e.data === 'object' && e.data !== null ? e.data.data : e.data;
+    if (typeof d === 'string' && /^0x[0-9a-f]{8}/i.test(d)) data = d;
+  }
+  if (data === null) return 'no reason given';
+  try {
+    return decodeErrorResult({ abi: errorsAbi, data }).errorName;
+  } catch {
+    return `error ${data.slice(0, 10)}`;
+  }
 }
 
 class JobError extends Error {}
@@ -166,7 +194,8 @@ export function createEns({ db, config, networks, chains, cap, queue, logger = c
     let gas;
     try {
       gas = await publicClient.estimateGas({ account: config.address, to: target, data });
-    } catch {
+    } catch (e) {
+      logger.warn(`ens ${name} ${job.chainId} ${job.label} cannot go out: ${revertName(e)}`);
       throw fail(`${name}:simulation_failed`);
     }
     let fees;
@@ -221,6 +250,16 @@ export function createEns({ db, config, networks, chains, cap, queue, logger = c
       const registrar = net.ensRegistrar;
       const token = net.ensPaymentToken;
       const read = (address, abi, functionName, args = []) => publicClient.readContract({ address, abi, functionName, args });
+
+      // Before anything is paid for. Only a clear "no" stops the job: a read that fails proves nothing, and the register
+      // step's own simulation still decides.
+      let mayRegister = null;
+      try {
+        mayRegister = await read(await read(registrar, registrarAbi, 'ETH_REGISTRY'), registryAbi, 'hasRootRoles', [ROLE_REGISTRAR, registrar]);
+      } catch {
+        logger.warn(`ens ${job.chainId}: the registrar's right to register names could not be read`);
+      }
+      if (mayRegister === false) throw fail('registrar_cannot_register');
 
       let total;
       try {

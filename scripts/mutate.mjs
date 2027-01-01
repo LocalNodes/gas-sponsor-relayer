@@ -886,6 +886,12 @@ export const MUTATIONS = [
   { id: "M340", item: "going rate", file: "src/chain.js", rule: "a send offers only the library's 1.2 times the base fee",
     find: "      fees: { baseFeeMultiplier: BASE_FEE_HEADROOM },\n",
     replace: "" },
+  { id: "M341", item: "ens", file: "src/sends/ens.js", rule: "a registrar without the right to register names is paid for anyway",
+    find: "if (mayRegister === false) throw fail('registrar_cannot_register');",
+    replace: "" },
+  { id: "M342", item: "ens", file: "src/sends/ens.js", rule: "a failed read of the registrar's right stops the job",
+    find: "if (mayRegister === false)",
+    replace: "if (mayRegister !== true)" },
 ];
 
 /** Leaf tests that failed, from node's TAP output (a suite's own "not ok" line is left out). */

@@ -395,8 +395,8 @@ A new registration for the same Safe and another space replaces the old space wh
 2. No name job for the old space has started registering. A job for `<label>` of an old space
    `<label>.eth` that is `pending`, `committed` or `registered` has started. So has a `failed` job,
    unless it failed before its register transaction went to the queue: at the `price`, `balance`,
-   `mint`, `approve`, `commit` or `wait` step, with `chain_not_available` or
-   `payment_token_balance_too_low`, or at the register step's own checks (`register:name_taken`,
+   `mint`, `approve`, `commit` or `wait` step, with `chain_not_available`,
+   `registrar_cannot_register` or `payment_token_balance_too_low`, or at the register step's own checks (`register:name_taken`,
    `register:unreadable`, `register:price_changed`, `register:simulation_failed`,
    `register:fee_estimate_failed`, `register:cap_reached`). A job that failed at an unknown point
    (`internal`, `interrupted_by_restart`) counts as started. When a job has started, the answer is
@@ -588,7 +588,9 @@ are the zero address and the duration is 365 days. Nothing is sent when any of t
 - `403 label_not_space`: `<label>.eth` is not the space the Safe was registered with, also when the space was replaced while the request was being checked.
 - `409 job_in_progress`: a job for that label has not finished. `409 name_taken`: the registrar says the label is not available.
 
-Otherwise the answer is `202 {"jobId", "status": "pending"}` and the job runs on in the background:
+Otherwise the answer is `202 {"jobId", "status": "pending"}` and the job runs on in the background. First it asks the
+`.eth` registry whether the registrar may still register names: ENS takes that right from a registrar it replaces, and
+the job then fails with `registrar_cannot_register` before anything is sent. Then it does these steps:
 mint the payment token (only on a network flagged `testnet` in `config/networks.json`; elsewhere the relayer's own balance must cover the price, else the job fails with `payment_token_balance_too_low`),
 `approve` the registrar, `commit`, wait until the chain's clock is `MIN_COMMITMENT_AGE` (read from the
 registrar) plus one second past the commit block, `register`, and read the owner back through the

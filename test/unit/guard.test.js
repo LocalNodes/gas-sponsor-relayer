@@ -18,7 +18,7 @@ const FUNCTION_NAME_RE = /functionName:\s*['"]([A-Za-z0-9_]+)['"]/g;
 // Functions the relayer may call: everything it may send, plus the read-only views it needs
 // (registration check, module discovery in groups.js, ENS availability, price, wait and owner reads). A read never changes state.
 const READ_ONLY = [
-  'isValidSignature', 'getModulesPaginated', 'avatar', 'target', 'isAvailable', 'getRegisterPrice', 'MIN_COMMITMENT_AGE', 'balanceOf', 'findExactOwner',
+  'isValidSignature', 'getModulesPaginated', 'avatar', 'target', 'isAvailable', 'getRegisterPrice', 'MIN_COMMITMENT_AGE', 'balanceOf', 'findExactOwner', 'ETH_REGISTRY', 'hasRootRoles',
   // Reality module and Reality.eth views (sends/reality.js, reclaim.js)
   'questionIds', 'executedProposalTransactions', 'minimumBond', 'questionCooldown', 'buildQuestion', 'getQuestionId',
   'isFinalized', 'getFinalizeTS', 'getBond', 'resultFor',
